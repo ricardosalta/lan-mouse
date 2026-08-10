@@ -9,6 +9,7 @@ use ashpd::{
     zbus::AsyncDrop,
 };
 use async_trait::async_trait;
+use std::collections::HashMap;
 
 use futures::FutureExt;
 use input_event::{
@@ -23,6 +24,35 @@ use super::{Emulation, EmulationHandle, error::XdpEmulationCreationError};
 pub(crate) struct DesktopPortalEmulation {
     proxy: RemoteDesktop,
     session: Session<RemoteDesktop>,
+    discrete_scroll: DiscreteScrollAccumulator,
+}
+
+#[derive(Default)]
+struct DiscreteScrollAccumulator {
+    remainders: HashMap<EmulationHandle, [i32; 2]>,
+}
+
+fn accumulate_discrete_scroll(remainder: &mut i32, value: i32) -> i32 {
+    let total = i64::from(*remainder) + i64::from(value);
+    let steps = total / 120;
+    *remainder = (total % 120) as i32;
+    steps as i32
+}
+
+impl DiscreteScrollAccumulator {
+    fn create(&mut self, client: EmulationHandle) {
+        self.remainders.entry(client).or_default();
+    }
+
+    fn destroy(&mut self, client: EmulationHandle) {
+        self.remainders.remove(&client);
+    }
+
+    fn accumulate(&mut self, client: EmulationHandle, axis: u8, value: i32) -> i32 {
+        let remainder_index = if axis == 0 { 0 } else { 1 };
+        let remainder = self.remainders.entry(client).or_default();
+        accumulate_discrete_scroll(&mut remainder[remainder_index], value)
+    }
 }
 
 impl DesktopPortalEmulation {
@@ -49,7 +79,11 @@ impl DesktopPortalEmulation {
         log::debug!("started session");
         let session = session;
 
-        Ok(Self { proxy, session })
+        Ok(Self {
+            proxy,
+            session,
+            discrete_scroll: DiscreteScrollAccumulator::default(),
+        })
     }
 }
 
@@ -58,7 +92,7 @@ impl Emulation for DesktopPortalEmulation {
     async fn consume(
         &mut self,
         event: input_event::Event,
-        _client: EmulationHandle,
+        client: EmulationHandle,
     ) -> Result<(), EmulationError> {
         match event {
             Pointer(p) => match p {
@@ -86,18 +120,21 @@ impl Emulation for DesktopPortalEmulation {
                         .await?;
                 }
                 PointerEvent::AxisDiscrete120 { axis, value } => {
-                    let axis = match axis {
+                    let axis_kind = match axis {
                         0 => Axis::Vertical,
                         _ => Axis::Horizontal,
                     };
-                    self.proxy
-                        .notify_pointer_axis_discrete(
-                            &self.session,
-                            axis,
-                            value / 120,
-                            Default::default(),
-                        )
-                        .await?;
+                    let steps = self.discrete_scroll.accumulate(client, axis, value);
+                    if steps != 0 {
+                        self.proxy
+                            .notify_pointer_axis_discrete(
+                                &self.session,
+                                axis_kind,
+                                steps,
+                                Default::default(),
+                            )
+                            .await?;
+                    }
                 }
                 PointerEvent::Axis {
                     time: _,
@@ -151,8 +188,12 @@ impl Emulation for DesktopPortalEmulation {
         Ok(())
     }
 
-    async fn create(&mut self, _client: EmulationHandle) {}
-    async fn destroy(&mut self, _client: EmulationHandle) {}
+    async fn create(&mut self, client: EmulationHandle) {
+        self.discrete_scroll.create(client);
+    }
+    async fn destroy(&mut self, client: EmulationHandle) {
+        self.discrete_scroll.destroy(client);
+    }
     async fn terminate(&mut self) {
         if let Err(e) = self.session.close().await {
             log::warn!("session.close(): {e}");
@@ -178,5 +219,56 @@ impl AsyncDrop for DesktopPortalEmulation {
             let _ = self.session.close().await;
         }
         .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DiscreteScrollAccumulator, accumulate_discrete_scroll};
+
+    #[test]
+    fn accumulates_high_resolution_scroll() {
+        let mut remainder = 0;
+        for _ in 0..7 {
+            assert_eq!(accumulate_discrete_scroll(&mut remainder, 15), 0);
+        }
+        assert_eq!(remainder, 105);
+        assert_eq!(accumulate_discrete_scroll(&mut remainder, 15), 1);
+        assert_eq!(remainder, 0);
+    }
+
+    #[test]
+    fn preserves_direction_and_partial_remainder() {
+        let mut remainder = 0;
+        assert_eq!(accumulate_discrete_scroll(&mut remainder, -60), 0);
+        assert_eq!(remainder, -60);
+        assert_eq!(accumulate_discrete_scroll(&mut remainder, -60), -1);
+        assert_eq!(remainder, 0);
+        assert_eq!(accumulate_discrete_scroll(&mut remainder, 240), 2);
+        assert_eq!(remainder, 0);
+    }
+
+    #[test]
+    fn isolates_clients_and_axes() {
+        let mut acc = DiscreteScrollAccumulator::default();
+        acc.create(1);
+        acc.create(2);
+        assert_eq!(acc.accumulate(1, 0, 60), 0);
+        assert_eq!(acc.accumulate(1, 1, 75), 0);
+        assert_eq!(acc.accumulate(2, 0, 105), 0);
+        assert_eq!(acc.accumulate(1, 0, 60), 1);
+        assert_eq!(acc.accumulate(1, 1, 45), 1);
+        assert_eq!(acc.accumulate(2, 0, 15), 1);
+    }
+
+    #[test]
+    fn destroy_and_recreate_discards_partial_delta() {
+        let mut acc = DiscreteScrollAccumulator::default();
+        acc.create(7);
+        assert_eq!(acc.accumulate(7, 0, 75), 0);
+        acc.destroy(7);
+        acc.create(7);
+        assert_eq!(acc.accumulate(7, 0, 45), 0);
+        assert_eq!(acc.accumulate(7, 0, 75), 1);
     }
 }
