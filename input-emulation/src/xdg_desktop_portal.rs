@@ -9,6 +9,7 @@ use ashpd::{
     zbus::AsyncDrop,
 };
 use async_trait::async_trait;
+use std::collections::HashMap;
 
 use futures::FutureExt;
 use input_event::{
@@ -23,6 +24,14 @@ use super::{Emulation, EmulationHandle, error::XdpEmulationCreationError};
 pub(crate) struct DesktopPortalEmulation {
     proxy: RemoteDesktop,
     session: Session<RemoteDesktop>,
+    scroll_remainders: HashMap<EmulationHandle, [i32; 2]>,
+}
+
+fn accumulate_discrete_scroll(remainder: &mut i32, value: i32) -> i32 {
+    let total = i64::from(*remainder) + i64::from(value);
+    let steps = total / 120;
+    *remainder = (total % 120) as i32;
+    steps as i32
 }
 
 impl DesktopPortalEmulation {
@@ -49,7 +58,11 @@ impl DesktopPortalEmulation {
         log::debug!("started session");
         let session = session;
 
-        Ok(Self { proxy, session })
+        Ok(Self {
+            proxy,
+            session,
+            scroll_remainders: HashMap::new(),
+        })
     }
 }
 
@@ -58,7 +71,7 @@ impl Emulation for DesktopPortalEmulation {
     async fn consume(
         &mut self,
         event: input_event::Event,
-        _client: EmulationHandle,
+        client: EmulationHandle,
     ) -> Result<(), EmulationError> {
         match event {
             Pointer(p) => match p {
@@ -86,18 +99,22 @@ impl Emulation for DesktopPortalEmulation {
                         .await?;
                 }
                 PointerEvent::AxisDiscrete120 { axis, value } => {
-                    let axis = match axis {
-                        0 => Axis::Vertical,
-                        _ => Axis::Horizontal,
+                    let (axis, remainder_index) = match axis {
+                        0 => (Axis::Vertical, 0),
+                        _ => (Axis::Horizontal, 1),
                     };
-                    self.proxy
-                        .notify_pointer_axis_discrete(
-                            &self.session,
-                            axis,
-                            value / 120,
-                            Default::default(),
-                        )
-                        .await?;
+                    let remainder = self.scroll_remainders.entry(client).or_default();
+                    let steps = accumulate_discrete_scroll(&mut remainder[remainder_index], value);
+                    if steps != 0 {
+                        self.proxy
+                            .notify_pointer_axis_discrete(
+                                &self.session,
+                                axis,
+                                steps,
+                                Default::default(),
+                            )
+                            .await?;
+                    }
                 }
                 PointerEvent::Axis {
                     time: _,
@@ -151,8 +168,12 @@ impl Emulation for DesktopPortalEmulation {
         Ok(())
     }
 
-    async fn create(&mut self, _client: EmulationHandle) {}
-    async fn destroy(&mut self, _client: EmulationHandle) {}
+    async fn create(&mut self, client: EmulationHandle) {
+        self.scroll_remainders.entry(client).or_default();
+    }
+    async fn destroy(&mut self, client: EmulationHandle) {
+        self.scroll_remainders.remove(&client);
+    }
     async fn terminate(&mut self) {
         if let Err(e) = self.session.close().await {
             log::warn!("session.close(): {e}");
@@ -178,5 +199,40 @@ impl AsyncDrop for DesktopPortalEmulation {
             let _ = self.session.close().await;
         }
         .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accumulate_discrete_scroll;
+
+    #[test]
+    fn accumulates_high_resolution_scroll() {
+        let mut remainder = 0;
+        for _ in 0..7 {
+            assert_eq!(accumulate_discrete_scroll(&mut remainder, 15), 0);
+        }
+        assert_eq!(remainder, 105);
+        assert_eq!(accumulate_discrete_scroll(&mut remainder, 15), 1);
+        assert_eq!(remainder, 0);
+    }
+
+    #[test]
+    fn preserves_direction_and_partial_remainder() {
+        let mut remainder = 0;
+        assert_eq!(accumulate_discrete_scroll(&mut remainder, -60), 0);
+        assert_eq!(remainder, -60);
+        assert_eq!(accumulate_discrete_scroll(&mut remainder, -60), -1);
+        assert_eq!(remainder, 0);
+        assert_eq!(accumulate_discrete_scroll(&mut remainder, 240), 2);
+        assert_eq!(remainder, 0);
+    }
+
+    #[test]
+    fn opposite_direction_cancels_unconsumed_delta() {
+        let mut remainder = 0;
+        assert_eq!(accumulate_discrete_scroll(&mut remainder, 75), 0);
+        assert_eq!(accumulate_discrete_scroll(&mut remainder, -75), 0);
+        assert_eq!(remainder, 0);
     }
 }
