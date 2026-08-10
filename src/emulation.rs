@@ -16,6 +16,11 @@ use tokio::{
     task::{JoinHandle, spawn_local},
 };
 
+const PEER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
+// Keep cleanup latency close to the timeout. A 5 s polling interval made
+// a lost key-up repeat for several seconds before stuck-key release ran.
+const PEER_WATCHDOG_INTERVAL: Duration = Duration::from_millis(250);
+
 /// emulation handling events received from a listener
 pub(crate) struct Emulation {
     task: JoinHandle<()>,
@@ -126,7 +131,7 @@ struct ListenTask {
 
 impl ListenTask {
     async fn run(mut self) {
-        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        let mut interval = tokio::time::interval(PEER_WATCHDOG_INTERVAL);
         let mut last_response = HashMap::new();
         let mut rejected_connections = HashMap::new();
         loop {
@@ -181,7 +186,7 @@ impl ListenTask {
                 },
                 _ = interval.tick() => {
                     last_response.retain(|&addr,instant| {
-                        if instant.elapsed() > Duration::from_secs(1) {
+                        if instant.elapsed() > PEER_RESPONSE_TIMEOUT {
                             log::warn!("releasing keys: {addr} not responding!");
                             self.emulation_proxy.remove(addr);
                             self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
@@ -421,5 +426,18 @@ impl<T> Drop for DropGuard<T> {
         self.tx
             .send(self.on_drop.take().expect("item"))
             .expect("channel closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PEER_RESPONSE_TIMEOUT, PEER_WATCHDOG_INTERVAL};
+    use std::time::Duration;
+
+    #[test]
+    fn stuck_key_cleanup_is_tightly_bounded_after_peer_silence() {
+        let worst_case = PEER_RESPONSE_TIMEOUT + PEER_WATCHDOG_INTERVAL;
+        assert!(worst_case <= Duration::from_millis(1250));
+        assert!(PEER_WATCHDOG_INTERVAL < PEER_RESPONSE_TIMEOUT);
     }
 }
