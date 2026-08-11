@@ -15,6 +15,9 @@ use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
 
 use crate::connect::LanMouseConnection;
+use crate::key_lease::{
+    KEY_HEARTBEAT_INTERVAL, KEY_LEASE_ACCEPT_ACK, KEY_LEASE_OFFER_ACK, KeyLeaseSender,
+};
 
 pub(crate) struct Capture {
     cancellation_token: CancellationToken,
@@ -79,6 +82,8 @@ impl Capture {
             captures: Default::default(),
             conn,
             event_tx,
+            key_lease_supported: false,
+            key_lease_sender: Default::default(),
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
             state: Default::default(),
@@ -163,6 +168,8 @@ struct CaptureTask {
     captures: Vec<(CaptureHandle, Position, CaptureType)>,
     conn: LanMouseConnection,
     event_tx: Sender<ICaptureEvent>,
+    key_lease_supported: bool,
+    key_lease_sender: KeyLeaseSender,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
     state: State,
@@ -264,6 +271,7 @@ impl CaptureTask {
         &mut self,
         capture: &mut InputCapture,
     ) -> Result<(), InputCaptureError> {
+        let mut key_heartbeat = tokio::time::interval(KEY_HEARTBEAT_INTERVAL);
         loop {
             tokio::select! {
                 event = capture.next() => match event {
@@ -281,9 +289,16 @@ impl CaptureTask {
 
                     match event {
                         // connection acknowlegded => set state to Sending
-                        ProtoEvent::Ack(_) => {
+                        ProtoEvent::Ack(serial) => {
                             log::info!("client {handle} acknowledged the connection!");
                             self.state = State::Sending;
+                            if serial == KEY_LEASE_OFFER_ACK && !self.key_lease_supported {
+                                self.key_lease_supported = true;
+                                log::debug!("client {handle}: peer supports key-lease heartbeats");
+                                if let Err(e) = self.conn.send(ProtoEvent::Ack(KEY_LEASE_ACCEPT_ACK), handle).await {
+                                    log::warn!("client {handle}: key-lease accept send failed; periodic retry will continue: {e}");
+                                }
+                            }
                         }
                         // client disconnected
                         ProtoEvent::Leave(_) => {
@@ -306,6 +321,11 @@ impl CaptureTask {
                     }
                     CaptureRequest::SetReleaseBind(bind) => {
                         self.release_bind.borrow_mut().clone_from(&bind);
+                    }
+                },
+                _ = key_heartbeat.tick() => {
+                    if self.state == State::Sending && self.key_lease_supported {
+                        self.send_key_heartbeats(capture).await?;
                     }
                 },
                 _ = self.cancellation_token.cancelled() => break,
@@ -348,6 +368,7 @@ impl CaptureTask {
         // activated a new client
         if event == CaptureEvent::Begin && Some(handle) != self.active_client {
             self.state = State::WaitingForAck;
+            self.key_lease_supported = false;
             self.active_client.replace(handle);
             self.event_tx
                 .send(ICaptureEvent::ClientEntered(handle))
@@ -355,6 +376,15 @@ impl CaptureTask {
         }
 
         let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
+
+        let event = match event {
+            CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { time, key, state })) => {
+                CaptureEvent::Input(Event::Keyboard(
+                    self.key_lease_sender.key_event(time, key, state),
+                ))
+            }
+            event => event,
+        };
 
         let event = match event {
             CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
@@ -373,6 +403,31 @@ impl CaptureTask {
         Ok(())
     }
 
+    async fn send_key_heartbeats(
+        &mut self,
+        capture: &mut InputCapture,
+    ) -> Result<(), CaptureError> {
+        let Some(handle) = self.active_client else {
+            return Ok(());
+        };
+        if let Err(e) = self
+            .conn
+            .send(ProtoEvent::Ack(KEY_LEASE_ACCEPT_ACK), handle)
+            .await
+        {
+            log::warn!("releasing capture: key-lease accept retry failed for client {handle}: {e}");
+            return self.release_capture(capture).await;
+        }
+        for key_event in self.key_lease_sender.heartbeats() {
+            let event = ProtoEvent::Input(Event::Keyboard(key_event));
+            if let Err(e) = self.conn.send(event, handle).await {
+                log::warn!("releasing capture: key heartbeat failed for client {handle}: {e}");
+                return self.release_capture(capture).await;
+            }
+        }
+        Ok(())
+    }
+
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
@@ -387,11 +442,9 @@ impl CaptureTask {
             // mods until its watchdog times out (1+ s) or our Leave
             // arrives — and Leave can be lost over UDP/DTLS.
             for key in capture.take_pressed_keys() {
-                let key_up = ProtoEvent::Input(Event::Keyboard(KeyboardEvent::Key {
-                    time: 0,
-                    key: key as u32,
-                    state: 0,
-                }));
+                let key_up = ProtoEvent::Input(Event::Keyboard(
+                    self.key_lease_sender.synthetic_release(key as u32),
+                ));
                 if let Err(e) = self.conn.send(key_up, handle).await {
                     log::warn!("failed to send key-up to client {handle}: {e}");
                 }
@@ -416,6 +469,8 @@ impl CaptureTask {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
         }
+        self.key_lease_sender.clear_held();
+        self.key_lease_supported = false;
         capture.release().await
     }
 }

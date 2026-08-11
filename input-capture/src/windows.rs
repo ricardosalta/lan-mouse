@@ -5,7 +5,7 @@ use futures::Stream;
 use std::pin::Pin;
 
 use std::task::ready;
-use tokio::sync::mpsc::{Receiver, channel};
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver, channel, unbounded_channel};
 
 use super::{Capture, CaptureError, CaptureEvent, Position};
 
@@ -14,6 +14,7 @@ mod event_thread;
 
 pub struct WindowsInputCapture {
     event_rx: Receiver<(Position, CaptureEvent)>,
+    reliable_rx: UnboundedReceiver<(Position, CaptureEvent)>,
     event_thread: EventThread,
 }
 
@@ -42,10 +43,12 @@ impl Capture for WindowsInputCapture {
 impl WindowsInputCapture {
     pub(crate) fn new() -> Self {
         let (event_tx, event_rx) = channel(10);
-        let event_thread = EventThread::new(event_tx);
+        let (reliable_tx, reliable_rx) = unbounded_channel();
+        let event_thread = EventThread::new(event_tx, reliable_tx);
         Self {
             event_thread,
             event_rx,
+            reliable_rx,
         }
     }
 }
@@ -53,6 +56,10 @@ impl WindowsInputCapture {
 impl Stream for WindowsInputCapture {
     type Item = Result<(Position, CaptureEvent), CaptureError>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Poll::Ready(Some(e)) = Pin::new(&mut self.reliable_rx).poll_recv(cx) {
+            return Poll::Ready(Some(Ok(e)));
+        }
+
         match ready!(self.event_rx.poll_recv(cx)) {
             None => Poll::Ready(None),
             Some(e) => Poll::Ready(Some(Ok(e))),
