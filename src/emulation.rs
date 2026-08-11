@@ -1,7 +1,11 @@
+use crate::key_lease::{
+    KEY_LEASE_ACCEPT_ACK, KEY_LEASE_OFFER_ACK, KEY_LEASE_SCAN_INTERVAL, KeyEventDecision,
+    KeyLeaseReceiver,
+};
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError};
-use input_event::Event;
+use input_event::{Event, KeyboardEvent};
 use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
@@ -14,6 +18,7 @@ use std::{
 use tokio::{
     select,
     task::{JoinHandle, spawn_local},
+    time::MissedTickBehavior,
 };
 
 const PEER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -145,9 +150,13 @@ impl ListenTask {
                                 if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
                                     log::info!("releasing capture: {addr} entered this device");
                                     self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
-                                    self.listener.reply(addr, ProtoEvent::Ack(0)).await;
+                                    self.listener.reply(addr, ProtoEvent::Ack(KEY_LEASE_OFFER_ACK)).await;
                                     self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
                                 }
+                            }
+                            ProtoEvent::Ack(serial) if serial == KEY_LEASE_ACCEPT_ACK => {
+                                log::debug!("{addr}: key-lease heartbeats negotiated");
+                                self.emulation_proxy.enable_key_lease(addr);
                             }
                             ProtoEvent::Leave(_) => {
                                 self.emulation_proxy.remove(addr);
@@ -215,6 +224,7 @@ pub(crate) struct EmulationProxy {
 
 enum ProxyRequest {
     Input(Event, SocketAddr),
+    EnableKeyLease(SocketAddr),
     Remove(SocketAddr),
     Terminate,
     Reenable,
@@ -232,6 +242,7 @@ impl EmulationProxy {
             request_rx,
             event_tx,
             handles: Default::default(),
+            key_leases: Default::default(),
             next_id: 0,
         };
         let task = spawn_local(emulation_task.run());
@@ -264,6 +275,12 @@ impl EmulationProxy {
         }
     }
 
+    fn enable_key_lease(&self, addr: SocketAddr) {
+        self.request_tx
+            .send(ProxyRequest::EnableKeyLease(addr))
+            .expect("channel closed");
+    }
+
     fn remove(&self, addr: SocketAddr) {
         self.request_tx
             .send(ProxyRequest::Remove(addr))
@@ -291,6 +308,7 @@ struct EmulationTask {
     request_rx: Receiver<ProxyRequest>,
     event_tx: Sender<EmulationEvent>,
     handles: HashMap<SocketAddr, EmulationHandle>,
+    key_leases: HashMap<SocketAddr, KeyLeaseReceiver>,
     next_id: EmulationHandle,
 }
 
@@ -309,7 +327,12 @@ impl EmulationTask {
                     ProxyRequest::Reenable => break,
                     ProxyRequest::Terminate => return,
                     ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
-                    ProxyRequest::Remove(..) => { /* emulation inactive => ignore */ }
+                    ProxyRequest::EnableKeyLease(addr) => {
+                        self.key_leases.entry(addr).or_default();
+                    }
+                    ProxyRequest::Remove(addr) => {
+                        self.key_leases.remove(&addr);
+                    }
                 }
             }
         }
@@ -320,7 +343,7 @@ impl EmulationTask {
         let mut emulation = tokio::select! {
             r = InputEmulation::new(self.backend) => r?,
             // allow termination event while requesting input emulation
-            _ = wait_for_termination(&mut self.request_rx) => return Ok(()),
+            _ = wait_for_termination(&mut self.request_rx, &mut self.key_leases) => return Ok(()),
         };
 
         // used to send enabled and disabled events
@@ -329,6 +352,10 @@ impl EmulationTask {
             EmulationEvent::EmulationEnabled,
             EmulationEvent::EmulationDisabled,
         );
+
+        for key_lease in self.key_leases.values_mut() {
+            key_lease.clear_held();
+        }
 
         // create active handles
         if let Err(e) = self.create_clients(&mut emulation).await {
@@ -349,7 +376,7 @@ impl EmulationTask {
         for handle in self.handles.values() {
             tokio::select! {
                 _ = emulation.create(*handle) => {},
-                _ = wait_for_termination(&mut self.request_rx) => return Ok(()),
+                _ = wait_for_termination(&mut self.request_rx, &mut self.key_leases) => return Ok(()),
             }
         }
         Ok(())
@@ -359,10 +386,28 @@ impl EmulationTask {
         &mut self,
         emulation: &mut InputEmulation,
     ) -> Result<(), InputEmulationError> {
+        let mut key_lease_scan = tokio::time::interval(KEY_LEASE_SCAN_INTERVAL);
+        key_lease_scan.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 e = self.request_rx.recv() => match e.expect("channel closed") {
                     ProxyRequest::Input(event, addr) => {
+                        let event = match event {
+                            Event::Keyboard(KeyboardEvent::Key { time, key, state }) => {
+                                if let Some(key_lease) = self.key_leases.get_mut(&addr) {
+                                    match key_lease.observe(time, key, state, Instant::now()) {
+                                        KeyEventDecision::Forward => {}
+                                        KeyEventDecision::RefreshOnly => continue,
+                                        KeyEventDecision::Drop => {
+                                            log::trace!("{addr}: dropping stale key event key={key} time={time}");
+                                            continue;
+                                        }
+                                    }
+                                }
+                                Event::Keyboard(KeyboardEvent::Key { time, key, state })
+                            }
+                            event => event,
+                        };
                         let handle = match self.handles.get(&addr) {
                             Some(&handle) => handle,
                             None => {
@@ -375,13 +420,45 @@ impl EmulationTask {
                         };
                         emulation.consume(event, handle).await?;
                     },
+                    ProxyRequest::EnableKeyLease(addr) => {
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            self.key_leases.entry(addr)
+                        {
+                            entry.insert(KeyLeaseReceiver::default());
+                            if let Some(&handle) = self.handles.get(&addr) {
+                                emulation.release_keys(handle).await?;
+                            }
+                        }
+                    }
                     ProxyRequest::Remove(addr) => {
+                        self.key_leases.remove(&addr);
                         if let Some(handle) = self.handles.remove(&addr) {
                             emulation.destroy(handle).await;
                         }
                     }
                     ProxyRequest::Terminate => break Ok(()),
                     ProxyRequest::Reenable => continue,
+                },
+                _ = key_lease_scan.tick() => {
+                    let now = Instant::now();
+                    let mut expired = Vec::new();
+                    for (&addr, key_lease) in &mut self.key_leases {
+                        let Some(&handle) = self.handles.get(&addr) else {
+                            continue;
+                        };
+                        for key in key_lease.expired_keys(now) {
+                            expired.push((addr, handle, key));
+                        }
+                    }
+                    for (addr, handle, key) in expired {
+                        log::warn!("releasing stale key lease: {addr}, key={key}");
+                        emulation
+                            .consume(
+                                Event::Keyboard(KeyboardEvent::Key { time: 0, key, state: 0 }),
+                                handle,
+                            )
+                            .await?;
+                    }
                 },
             }
         }
@@ -397,12 +474,20 @@ fn to_ipc_pos(pos: Position) -> lan_mouse_ipc::Position {
     }
 }
 
-async fn wait_for_termination(rx: &mut Receiver<ProxyRequest>) {
+async fn wait_for_termination(
+    rx: &mut Receiver<ProxyRequest>,
+    key_leases: &mut HashMap<SocketAddr, KeyLeaseReceiver>,
+) {
     loop {
         match rx.recv().await.expect("channel closed") {
             ProxyRequest::Terminate => return,
             ProxyRequest::Input(_, _) => continue,
-            ProxyRequest::Remove(_) => continue,
+            ProxyRequest::EnableKeyLease(addr) => {
+                key_leases.entry(addr).or_default();
+            }
+            ProxyRequest::Remove(addr) => {
+                key_leases.remove(&addr);
+            }
             ProxyRequest::Reenable => continue,
         }
     }
