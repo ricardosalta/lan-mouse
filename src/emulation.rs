@@ -6,7 +6,7 @@ use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     rc::Rc,
     time::{Duration, Instant},
@@ -16,10 +16,28 @@ use tokio::{
     task::{JoinHandle, spawn_local},
 };
 
-const PEER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
-// Keep cleanup latency close to the timeout. A 5 s polling interval made
-// a lost key-up repeat for several seconds before stuck-key release ran.
+const STUCK_KEY_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
+const PEER_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+// Poll frequently enough that stuck-key release stays within 1.25 s while
+// network liveness gets a separate, less aggressive timeout.
 const PEER_WATCHDOG_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PeerSilenceAction {
+    None,
+    ReleaseKeys,
+    Disconnect,
+}
+
+fn peer_silence_action(elapsed: Duration, keys_released: bool) -> PeerSilenceAction {
+    if elapsed > PEER_DISCONNECT_TIMEOUT {
+        PeerSilenceAction::Disconnect
+    } else if elapsed > STUCK_KEY_RELEASE_TIMEOUT && !keys_released {
+        PeerSilenceAction::ReleaseKeys
+    } else {
+        PeerSilenceAction::None
+    }
+}
 
 /// emulation handling events received from a listener
 pub(crate) struct Emulation {
@@ -133,6 +151,7 @@ impl ListenTask {
     async fn run(mut self) {
         let mut interval = tokio::time::interval(PEER_WATCHDOG_INTERVAL);
         let mut last_response = HashMap::new();
+        let mut keys_released_for_stale = HashSet::new();
         let mut rejected_connections = HashMap::new();
         loop {
             select! {
@@ -140,6 +159,7 @@ impl ListenTask {
                     Some(ListenEvent::Msg { event, addr }) => {
                         log::trace!("{event} <-<-<-<-<- {addr}");
                         last_response.insert(addr, Instant::now());
+                        keys_released_for_stale.remove(&addr);
                         match event {
                             ProtoEvent::Enter(pos) => {
                                 if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
@@ -150,6 +170,8 @@ impl ListenTask {
                                 }
                             }
                             ProtoEvent::Leave(_) => {
+                                last_response.remove(&addr);
+                                keys_released_for_stale.remove(&addr);
                                 self.emulation_proxy.remove(addr);
                                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                             }
@@ -185,16 +207,30 @@ impl ListenTask {
                     EmulationRequest::Terminate => break,
                 },
                 _ = interval.tick() => {
-                    last_response.retain(|&addr,instant| {
-                        if instant.elapsed() > PEER_RESPONSE_TIMEOUT {
-                            log::warn!("releasing keys: {addr} not responding!");
-                            self.emulation_proxy.remove(addr);
-                            self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
-                            false
-                        } else {
-                            true
+                    let mut disconnected = Vec::new();
+                    for (&addr, instant) in &last_response {
+                        match peer_silence_action(
+                            instant.elapsed(),
+                            keys_released_for_stale.contains(&addr),
+                        ) {
+                            PeerSilenceAction::None => {}
+                            PeerSilenceAction::ReleaseKeys => {
+                                log::warn!("releasing stuck keys: {addr} not responding");
+                                self.emulation_proxy.release_keys(addr);
+                                keys_released_for_stale.insert(addr);
+                            }
+                            PeerSilenceAction::Disconnect => {
+                                log::warn!("disconnecting stale peer: {addr} not responding");
+                                self.emulation_proxy.remove(addr);
+                                self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
+                                disconnected.push(addr);
+                            }
                         }
-                    });
+                    }
+                    for addr in disconnected {
+                        last_response.remove(&addr);
+                        keys_released_for_stale.remove(&addr);
+                    }
                 }
             }
         }
@@ -215,6 +251,7 @@ pub(crate) struct EmulationProxy {
 
 enum ProxyRequest {
     Input(Event, SocketAddr),
+    ReleaseKeys(SocketAddr),
     Remove(SocketAddr),
     Terminate,
     Reenable,
@@ -264,6 +301,12 @@ impl EmulationProxy {
         }
     }
 
+    fn release_keys(&self, addr: SocketAddr) {
+        self.request_tx
+            .send(ProxyRequest::ReleaseKeys(addr))
+            .expect("channel closed");
+    }
+
     fn remove(&self, addr: SocketAddr) {
         self.request_tx
             .send(ProxyRequest::Remove(addr))
@@ -309,6 +352,7 @@ impl EmulationTask {
                     ProxyRequest::Reenable => break,
                     ProxyRequest::Terminate => return,
                     ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
+                    ProxyRequest::ReleaseKeys(..) => { /* emulation inactive => ignore */ }
                     ProxyRequest::Remove(..) => { /* emulation inactive => ignore */ }
                 }
             }
@@ -375,6 +419,13 @@ impl EmulationTask {
                         };
                         emulation.consume(event, handle).await?;
                     },
+                    ProxyRequest::ReleaseKeys(addr) => {
+                        if let Some(&handle) = self.handles.get(&addr) {
+                            if let Err(e) = emulation.release_keys(handle).await {
+                                log::warn!("failed to release keys for {addr}: {e}");
+                            }
+                        }
+                    }
                     ProxyRequest::Remove(addr) => {
                         if let Some(handle) = self.handles.remove(&addr) {
                             emulation.destroy(handle).await;
@@ -402,6 +453,7 @@ async fn wait_for_termination(rx: &mut Receiver<ProxyRequest>) {
         match rx.recv().await.expect("channel closed") {
             ProxyRequest::Terminate => return,
             ProxyRequest::Input(_, _) => continue,
+            ProxyRequest::ReleaseKeys(_) => continue,
             ProxyRequest::Remove(_) => continue,
             ProxyRequest::Reenable => continue,
         }
@@ -431,13 +483,31 @@ impl<T> Drop for DropGuard<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PEER_RESPONSE_TIMEOUT, PEER_WATCHDOG_INTERVAL};
+    use super::{
+        PEER_DISCONNECT_TIMEOUT, PEER_WATCHDOG_INTERVAL, PeerSilenceAction,
+        STUCK_KEY_RELEASE_TIMEOUT, peer_silence_action,
+    };
     use std::time::Duration;
 
     #[test]
-    fn stuck_key_cleanup_is_tightly_bounded_after_peer_silence() {
-        let worst_case = PEER_RESPONSE_TIMEOUT + PEER_WATCHDOG_INTERVAL;
-        assert!(worst_case <= Duration::from_millis(1250));
-        assert!(PEER_WATCHDOG_INTERVAL < PEER_RESPONSE_TIMEOUT);
+    fn stale_peer_releases_keys_before_disconnect() {
+        assert_eq!(
+            peer_silence_action(Duration::from_millis(1251), false),
+            PeerSilenceAction::ReleaseKeys
+        );
+        assert_eq!(
+            peer_silence_action(Duration::from_millis(1251), true),
+            PeerSilenceAction::None
+        );
+        assert_eq!(
+            peer_silence_action(Duration::from_millis(4001), true),
+            PeerSilenceAction::Disconnect
+        );
+    }
+
+    #[test]
+    fn release_latency_remains_tightly_bounded_without_short_disconnect_timeout() {
+        assert!(STUCK_KEY_RELEASE_TIMEOUT + PEER_WATCHDOG_INTERVAL <= Duration::from_millis(1250));
+        assert!(PEER_DISCONNECT_TIMEOUT >= Duration::from_secs(4));
     }
 }

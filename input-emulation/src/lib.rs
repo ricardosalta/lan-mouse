@@ -238,3 +238,82 @@ trait Emulation: Send {
     async fn destroy(&mut self, handle: EmulationHandle);
     async fn terminate(&mut self);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingEmulation {
+        events: Arc<Mutex<Vec<Event>>>,
+    }
+
+    #[async_trait]
+    impl Emulation for RecordingEmulation {
+        async fn consume(
+            &mut self,
+            event: Event,
+            _: EmulationHandle,
+        ) -> Result<(), EmulationError> {
+            self.events.lock().unwrap().push(event);
+            Ok(())
+        }
+        async fn create(&mut self, _: EmulationHandle) {}
+        async fn destroy(&mut self, _: EmulationHandle) {}
+        async fn terminate(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn release_keys_synthesizes_key_up() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut input = InputEmulation {
+            emulation: Box::new(RecordingEmulation {
+                events: events.clone(),
+            }),
+            handles: HashSet::new(),
+            pressed_keys: HashMap::new(),
+        };
+        let handle = 7;
+        assert!(input.create(handle).await);
+        input
+            .consume(
+                Event::Keyboard(KeyboardEvent::Key {
+                    time: 1,
+                    key: 14,
+                    state: 1,
+                }),
+                handle,
+            )
+            .await
+            .unwrap();
+        assert!(input.has_pressed_keys(handle));
+        input.release_keys(handle).await.unwrap();
+        assert!(!input.has_pressed_keys(handle));
+        let got = events.lock().unwrap();
+        assert!(matches!(
+            got[0],
+            Event::Keyboard(KeyboardEvent::Key {
+                key: 14,
+                state: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            got[1],
+            Event::Keyboard(KeyboardEvent::Key {
+                key: 14,
+                state: 0,
+                ..
+            })
+        ));
+        assert!(matches!(
+            got[2],
+            Event::Keyboard(KeyboardEvent::Modifiers {
+                depressed: 0,
+                latched: 0,
+                locked: 0,
+                group: 0
+            })
+        ));
+    }
+}
