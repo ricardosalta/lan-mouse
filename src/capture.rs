@@ -8,7 +8,7 @@ use futures::StreamExt;
 use input_capture::{
     CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
 };
-use input_event::{Event, KeyboardEvent, scancode};
+use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
 use lan_mouse_proto::ProtoEvent;
 use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::task::{JoinHandle, spawn_local};
@@ -16,7 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::connect::LanMouseConnection;
 use crate::key_lease::{
-    KEY_HEARTBEAT_INTERVAL, KEY_LEASE_ACCEPT_ACK, KEY_LEASE_OFFER_ACK, KeyLeaseSender,
+    INPUT_LEASE_ACCEPT_ACK, INPUT_LEASE_OFFER_ACK, KEY_HEARTBEAT_INTERVAL, KEY_LEASE_ACCEPT_ACK,
+    KEY_LEASE_OFFER_ACK, KeyLeaseSender,
 };
 
 pub(crate) struct Capture {
@@ -84,6 +85,8 @@ impl Capture {
             event_tx,
             key_lease_supported: false,
             key_lease_sender: Default::default(),
+            button_lease_supported: false,
+            button_lease_sender: Default::default(),
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
             state: Default::default(),
@@ -170,6 +173,9 @@ struct CaptureTask {
     event_tx: Sender<ICaptureEvent>,
     key_lease_supported: bool,
     key_lease_sender: KeyLeaseSender,
+    /// peer offered KLS2: held mouse buttons are leased as well
+    button_lease_supported: bool,
+    button_lease_sender: KeyLeaseSender,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
     state: State,
@@ -292,10 +298,11 @@ impl CaptureTask {
                         ProtoEvent::Ack(serial) => {
                             log::info!("client {handle} acknowledged the connection!");
                             self.state = State::Sending;
-                            if serial == KEY_LEASE_OFFER_ACK && !self.key_lease_supported {
+                            if (serial == KEY_LEASE_OFFER_ACK || serial == INPUT_LEASE_OFFER_ACK) && !self.key_lease_supported {
                                 self.key_lease_supported = true;
-                                log::debug!("client {handle}: peer supports key-lease heartbeats");
-                                if let Err(e) = self.conn.send(ProtoEvent::Ack(KEY_LEASE_ACCEPT_ACK), handle).await {
+                                self.button_lease_supported = serial == INPUT_LEASE_OFFER_ACK;
+                                log::debug!("client {handle}: peer supports key-lease heartbeats (buttons: {})", self.button_lease_supported);
+                                if let Err(e) = self.conn.send(ProtoEvent::Ack(self.lease_accept_ack()), handle).await {
                                     log::warn!("client {handle}: key-lease accept send failed; periodic retry will continue: {e}");
                                 }
                             }
@@ -369,6 +376,7 @@ impl CaptureTask {
         if event == CaptureEvent::Begin && Some(handle) != self.active_client {
             self.state = State::WaitingForAck;
             self.key_lease_supported = false;
+            self.button_lease_supported = false;
             self.active_client.replace(handle);
             self.event_tx
                 .send(ICaptureEvent::ClientEntered(handle))
@@ -383,6 +391,13 @@ impl CaptureTask {
                     self.key_lease_sender.key_event(time, key, state),
                 ))
             }
+            CaptureEvent::Input(Event::Pointer(PointerEvent::Button {
+                time,
+                button,
+                state,
+            })) => CaptureEvent::Input(Event::Pointer(
+                self.button_lease_sender.button_event(time, button, state),
+            )),
             event => event,
         };
 
@@ -412,7 +427,7 @@ impl CaptureTask {
         };
         if let Err(e) = self
             .conn
-            .send(ProtoEvent::Ack(KEY_LEASE_ACCEPT_ACK), handle)
+            .send(ProtoEvent::Ack(self.lease_accept_ack()), handle)
             .await
         {
             log::warn!("releasing capture: key-lease accept retry failed for client {handle}: {e}");
@@ -425,7 +440,26 @@ impl CaptureTask {
                 return self.release_capture(capture).await;
             }
         }
+        if self.button_lease_supported {
+            for button_event in self.button_lease_sender.button_heartbeats() {
+                let event = ProtoEvent::Input(Event::Pointer(button_event));
+                if let Err(e) = self.conn.send(event, handle).await {
+                    log::warn!(
+                        "releasing capture: button heartbeat failed for client {handle}: {e}"
+                    );
+                    return self.release_capture(capture).await;
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn lease_accept_ack(&self) -> u32 {
+        if self.button_lease_supported {
+            INPUT_LEASE_ACCEPT_ACK
+        } else {
+            KEY_LEASE_ACCEPT_ACK
+        }
     }
 
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
@@ -447,6 +481,17 @@ impl CaptureTask {
                 ));
                 if let Err(e) = self.conn.send(key_up, handle).await {
                     log::warn!("failed to send key-up to client {handle}: {e}");
+                }
+            }
+            // Likewise release every mouse button the peer saw go down
+            // without a matching up (e.g. a right-drag that ended after
+            // the cursor left), so it cannot stay logically held there.
+            for button in self.button_lease_sender.held_ids() {
+                let button_up = ProtoEvent::Input(Event::Pointer(
+                    self.button_lease_sender.synthetic_button_release(button),
+                ));
+                if let Err(e) = self.conn.send(button_up, handle).await {
+                    log::warn!("failed to send button-up to client {handle}: {e}");
                 }
             }
             // Reset the modifier mask too. The peer's input-emulation
@@ -471,6 +516,8 @@ impl CaptureTask {
         }
         self.key_lease_sender.clear_held();
         self.key_lease_supported = false;
+        self.button_lease_sender.clear_held();
+        self.button_lease_supported = false;
         capture.release().await
     }
 }

@@ -3,12 +3,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use input_event::KeyboardEvent;
+use input_event::{KeyboardEvent, PointerEvent};
 
 // Capability negotiation reuses Ack's existing u32 payload, so the wire format
 // stays unchanged and old peers continue to accept the handshake.
 pub(crate) const KEY_LEASE_OFFER_ACK: u32 = 0x4b4c_5331; // "KLS1"
 pub(crate) const KEY_LEASE_ACCEPT_ACK: u32 = 0x4b4c_4131; // "KLA1"
+// Version 2 additionally leases held mouse buttons. A v2 receiver offers KLS2;
+// a v2 sender answers KLA2 (keys + buttons) and still answers KLS1 with KLA1.
+pub(crate) const INPUT_LEASE_OFFER_ACK: u32 = 0x4b4c_5332; // "KLS2"
+pub(crate) const INPUT_LEASE_ACCEPT_ACK: u32 = 0x4b4c_4132; // "KLA2"
 
 pub(crate) const KEY_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
 pub(crate) const KEY_LEASE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -28,33 +32,50 @@ pub(crate) struct KeyLeaseSender {
 
 impl KeyLeaseSender {
     pub(crate) fn key_event(&mut self, time: u32, key: u32, state: u8) -> KeyboardEvent {
-        if state != 0 {
-            if let Some(&generation) = self.held.get(&key) {
-                return KeyboardEvent::Key {
-                    time: generation,
-                    key,
-                    state,
-                };
-            }
+        let time = self.transition(time, key, state != 0);
+        KeyboardEvent::Key { time, key, state }
+    }
 
-            let time = self.next_transition_time(time);
-            self.held.insert(key, time);
-            KeyboardEvent::Key { time, key, state }
-        } else {
-            let time = self.next_transition_time(time);
-            self.held.remove(&key);
-            KeyboardEvent::Key { time, key, state }
+    /// Button counterpart of `key_event`; `button` ids live in their own sender.
+    pub(crate) fn button_event(&mut self, time: u32, button: u32, state: u32) -> PointerEvent {
+        let time = self.transition(time, button, state != 0);
+        PointerEvent::Button {
+            time,
+            button,
+            state,
         }
     }
 
-    pub(crate) fn heartbeats(&self) -> Vec<KeyboardEvent> {
+    /// Returns the generation to send: repeats of a held id reuse its down
+    /// generation; real transitions get a strictly newer serial.
+    fn transition(&mut self, time: u32, id: u32, down: bool) -> u32 {
+        if down {
+            if let Some(&generation) = self.held.get(&id) {
+                return generation;
+            }
+            let time = self.next_transition_time(time);
+            self.held.insert(id, time);
+            time
+        } else {
+            let time = self.next_transition_time(time);
+            self.held.remove(&id);
+            time
+        }
+    }
+
+    fn held_sorted(&self) -> Vec<(u32, u32)> {
         let mut held = self
             .held
             .iter()
-            .map(|(&key, &time)| (key, time))
+            .map(|(&id, &time)| (id, time))
             .collect::<Vec<_>>();
-        held.sort_unstable_by_key(|&(key, _)| key);
-        held.into_iter()
+        held.sort_unstable_by_key(|&(id, _)| id);
+        held
+    }
+
+    pub(crate) fn heartbeats(&self) -> Vec<KeyboardEvent> {
+        self.held_sorted()
+            .into_iter()
             .map(|(key, time)| KeyboardEvent::Key {
                 time,
                 key,
@@ -63,15 +84,44 @@ impl KeyLeaseSender {
             .collect()
     }
 
-    pub(crate) fn synthetic_release(&mut self, key: u32) -> KeyboardEvent {
+    pub(crate) fn button_heartbeats(&self) -> Vec<PointerEvent> {
+        self.held_sorted()
+            .into_iter()
+            .map(|(button, time)| PointerEvent::Button {
+                time,
+                button,
+                state: 1,
+            })
+            .collect()
+    }
+
+    pub(crate) fn held_ids(&self) -> Vec<u32> {
+        self.held_sorted().into_iter().map(|(id, _)| id).collect()
+    }
+
+    fn synthetic_release_time(&mut self, id: u32) -> u32 {
         let time = self
             .last_transition_time
             .map_or(1, |last| last.wrapping_add(1));
         self.last_transition_time = Some(time);
-        self.held.remove(&key);
+        self.held.remove(&id);
+        time
+    }
+
+    pub(crate) fn synthetic_release(&mut self, key: u32) -> KeyboardEvent {
+        let time = self.synthetic_release_time(key);
         KeyboardEvent::Key {
             time,
             key,
+            state: 0,
+        }
+    }
+
+    pub(crate) fn synthetic_button_release(&mut self, button: u32) -> PointerEvent {
+        let time = self.synthetic_release_time(button);
+        PointerEvent::Button {
+            time,
+            button,
             state: 0,
         }
     }
@@ -353,6 +403,54 @@ mod tests {
         assert_eq!(
             new_session.observe(10, 30, 1, start),
             KeyEventDecision::Forward
+        );
+    }
+
+    #[test]
+    fn button_sender_heartbeats_and_releases_held_buttons() {
+        let mut sender = KeyLeaseSender::default();
+        let down = sender.button_event(0, input_event::BTN_RIGHT, 1);
+        let PointerEvent::Button { time: generation, .. } = down else {
+            unreachable!()
+        };
+        assert_eq!(
+            sender.button_heartbeats(),
+            vec![PointerEvent::Button {
+                time: generation,
+                button: input_event::BTN_RIGHT,
+                state: 1
+            }]
+        );
+        assert_eq!(sender.held_ids(), vec![input_event::BTN_RIGHT]);
+        let release = sender.synthetic_button_release(input_event::BTN_RIGHT);
+        let PointerEvent::Button { time: up, state, .. } = release else {
+            unreachable!()
+        };
+        assert!(serial_is_newer(up, generation));
+        assert_eq!(state, 0);
+        assert!(sender.button_heartbeats().is_empty());
+    }
+
+    #[test]
+    fn button_with_zero_timestamps_still_orders_transitions() {
+        let mut sender = KeyLeaseSender::default();
+        let mut receiver = KeyLeaseReceiver::default();
+        let start = Instant::now();
+        let times = [(1, 0), (0, 1), (1, 2)]
+            .map(|(state, _)| match sender.button_event(0, input_event::BTN_RIGHT, state) {
+                PointerEvent::Button { time, .. } => (time, state as u8),
+                _ => unreachable!(),
+            });
+        for (time, state) in times {
+            assert_eq!(
+                receiver.observe(time, input_event::BTN_RIGHT, state, start),
+                KeyEventDecision::Forward
+            );
+        }
+        // a lost release: the lease expires and the button is reported once
+        assert_eq!(
+            receiver.expired_keys(start + KEY_LEASE_TIMEOUT + Duration::from_millis(1)),
+            vec![input_event::BTN_RIGHT]
         );
     }
 }

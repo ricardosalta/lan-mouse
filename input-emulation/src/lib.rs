@@ -4,7 +4,7 @@ use std::{
     fmt::Display,
 };
 
-use input_event::{Event, KeyboardEvent};
+use input_event::{Event, KeyboardEvent, PointerEvent};
 
 pub use self::error::{EmulationCreationError, EmulationError, InputEmulationError};
 
@@ -73,6 +73,7 @@ pub struct InputEmulation {
     emulation: Box<dyn Emulation>,
     handles: HashSet<EmulationHandle>,
     pressed_keys: HashMap<EmulationHandle, HashSet<u32>>,
+    pressed_buttons: HashMap<EmulationHandle, HashSet<u32>>,
 }
 
 impl InputEmulation {
@@ -96,6 +97,7 @@ impl InputEmulation {
             emulation,
             handles: HashSet::new(),
             pressed_keys: HashMap::new(),
+            pressed_buttons: HashMap::new(),
         })
     }
 
@@ -149,6 +151,14 @@ impl InputEmulation {
                 }
                 Ok(())
             }
+            Event::Pointer(PointerEvent::Button { button, state, .. }) => {
+                // track held buttons so release_keys can free them too;
+                // duplicate downs/ups are dropped like keys
+                if self.update_pressed_buttons(handle, button, state) {
+                    self.emulation.consume(event, handle).await?;
+                }
+                Ok(())
+            }
             _ => self.emulation.consume(event, handle).await,
         }
     }
@@ -156,6 +166,7 @@ impl InputEmulation {
     pub async fn create(&mut self, handle: EmulationHandle) -> bool {
         if self.handles.insert(handle) {
             self.pressed_keys.insert(handle, HashSet::new());
+            self.pressed_buttons.insert(handle, HashSet::new());
             self.emulation.create(handle).await;
             true
         } else {
@@ -167,6 +178,7 @@ impl InputEmulation {
         let _ = self.release_keys(handle).await;
         if self.handles.remove(&handle) {
             self.pressed_keys.remove(&handle);
+            self.pressed_buttons.remove(&handle);
             self.emulation.destroy(handle).await
         }
     }
@@ -194,6 +206,20 @@ impl InputEmulation {
             }
         }
 
+        if let Some(buttons) = self.pressed_buttons.get_mut(&handle) {
+            let mut buttons = buttons.drain().collect::<Vec<_>>();
+            buttons.sort_unstable();
+            for button in buttons {
+                let event = Event::Pointer(PointerEvent::Button {
+                    time: 0,
+                    button,
+                    state: 0,
+                });
+                self.emulation.consume(event, handle).await?;
+                log::warn!("releasing stuck button: {button:#x}");
+            }
+        }
+
         let event = Event::Keyboard(KeyboardEvent::Modifiers {
             depressed: 0,
             latched: 0,
@@ -208,6 +234,19 @@ impl InputEmulation {
         self.pressed_keys
             .get(&handle)
             .is_some_and(|p| !p.is_empty())
+    }
+
+    /// update the pressed_buttons for the given handle
+    /// returns whether the event should be processed
+    fn update_pressed_buttons(&mut self, handle: EmulationHandle, button: u32, state: u32) -> bool {
+        let Some(pressed_buttons) = self.pressed_buttons.get_mut(&handle) else {
+            return false;
+        };
+        if state == 0 {
+            pressed_buttons.remove(&button)
+        } else {
+            pressed_buttons.insert(button)
+        }
     }
 
     /// update the pressed_keys for the given handle
@@ -272,6 +311,7 @@ mod tests {
             }),
             handles: HashSet::new(),
             pressed_keys: HashMap::new(),
+            pressed_buttons: HashMap::new(),
         };
         let handle = 7;
         assert!(input.create(handle).await);
@@ -315,5 +355,46 @@ mod tests {
                 group: 0
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn release_keys_releases_held_buttons_once() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut input = InputEmulation {
+            emulation: Box::new(RecordingEmulation {
+                events: events.clone(),
+            }),
+            handles: HashSet::new(),
+            pressed_keys: HashMap::new(),
+            pressed_buttons: HashMap::new(),
+        };
+        let handle = 3;
+        assert!(input.create(handle).await);
+        let right = |state| {
+            Event::Pointer(PointerEvent::Button {
+                time: 1,
+                button: input_event::BTN_RIGHT,
+                state,
+            })
+        };
+        input.consume(right(1), handle).await.unwrap();
+        // duplicate down is not re-emitted
+        input.consume(right(1), handle).await.unwrap();
+        input.release_keys(handle).await.unwrap();
+        // already released: a late up is dropped, a second release is a no-op
+        input.consume(right(0), handle).await.unwrap();
+        input.release_keys(handle).await.unwrap();
+        let got = events.lock().unwrap();
+        let buttons = got
+            .iter()
+            .filter_map(|e| match e {
+                Event::Pointer(PointerEvent::Button { button, state, .. }) => Some((*button, *state)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            buttons,
+            vec![(input_event::BTN_RIGHT, 1), (input_event::BTN_RIGHT, 0)]
+        );
     }
 }

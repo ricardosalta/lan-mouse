@@ -1,11 +1,11 @@
 use crate::key_lease::{
-    KEY_LEASE_ACCEPT_ACK, KEY_LEASE_OFFER_ACK, KEY_LEASE_SCAN_INTERVAL, KeyEventDecision,
-    KeyLeaseReceiver,
+    INPUT_LEASE_ACCEPT_ACK, INPUT_LEASE_OFFER_ACK, KEY_LEASE_ACCEPT_ACK, KEY_LEASE_SCAN_INTERVAL,
+    KeyEventDecision, KeyLeaseReceiver,
 };
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError};
-use input_event::{Event, KeyboardEvent};
+use input_event::{Event, KeyboardEvent, PointerEvent};
 use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
@@ -170,13 +170,17 @@ impl ListenTask {
                                 if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
                                     log::info!("releasing capture: {addr} entered this device");
                                     self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
-                                    self.listener.reply(addr, ProtoEvent::Ack(KEY_LEASE_OFFER_ACK)).await;
+                                    self.listener.reply(addr, ProtoEvent::Ack(INPUT_LEASE_OFFER_ACK)).await;
                                     self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
                                 }
                             }
                             ProtoEvent::Ack(serial) if serial == KEY_LEASE_ACCEPT_ACK => {
                                 log::debug!("{addr}: key-lease heartbeats negotiated");
-                                self.emulation_proxy.enable_key_lease(addr);
+                                self.emulation_proxy.enable_key_lease(addr, false);
+                            }
+                            ProtoEvent::Ack(serial) if serial == INPUT_LEASE_ACCEPT_ACK => {
+                                log::debug!("{addr}: key- and button-lease heartbeats negotiated");
+                                self.emulation_proxy.enable_key_lease(addr, true);
                             }
                             ProtoEvent::Leave(_) => {
                                 last_response.remove(&addr);
@@ -261,7 +265,7 @@ pub(crate) struct EmulationProxy {
 enum ProxyRequest {
     Input(Event, SocketAddr),
     ReleaseKeys(SocketAddr),
-    EnableKeyLease(SocketAddr),
+    EnableKeyLease(SocketAddr, bool),
     Remove(SocketAddr),
     Terminate,
     Reenable,
@@ -280,6 +284,7 @@ impl EmulationProxy {
             event_tx,
             handles: Default::default(),
             key_leases: Default::default(),
+            button_leases: Default::default(),
             next_id: 0,
         };
         let task = spawn_local(emulation_task.run());
@@ -312,9 +317,9 @@ impl EmulationProxy {
         }
     }
 
-    fn enable_key_lease(&self, addr: SocketAddr) {
+    fn enable_key_lease(&self, addr: SocketAddr, buttons: bool) {
         self.request_tx
-            .send(ProxyRequest::EnableKeyLease(addr))
+            .send(ProxyRequest::EnableKeyLease(addr, buttons))
             .expect("channel closed");
     }
 
@@ -352,6 +357,7 @@ struct EmulationTask {
     event_tx: Sender<EmulationEvent>,
     handles: HashMap<SocketAddr, EmulationHandle>,
     key_leases: HashMap<SocketAddr, KeyLeaseReceiver>,
+    button_leases: HashMap<SocketAddr, KeyLeaseReceiver>,
     next_id: EmulationHandle,
 }
 
@@ -371,15 +377,17 @@ impl EmulationTask {
                     ProxyRequest::Terminate => return,
                     ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
                     ProxyRequest::ReleaseKeys(addr) => {
-                        if let Some(key_lease) = self.key_leases.get_mut(&addr) {
-                            key_lease.clear_held();
-                        }
+                        clear_leases(&mut self.key_leases, &mut self.button_leases, addr);
                     }
-                    ProxyRequest::EnableKeyLease(addr) => {
+                    ProxyRequest::EnableKeyLease(addr, buttons) => {
                         self.key_leases.entry(addr).or_default();
+                        if buttons {
+                            self.button_leases.entry(addr).or_default();
+                        }
                     }
                     ProxyRequest::Remove(addr) => {
                         self.key_leases.remove(&addr);
+                        self.button_leases.remove(&addr);
                     }
                 }
             }
@@ -391,7 +399,7 @@ impl EmulationTask {
         let mut emulation = tokio::select! {
             r = InputEmulation::new(self.backend) => r?,
             // allow termination event while requesting input emulation
-            _ = wait_for_termination(&mut self.request_rx, &mut self.key_leases) => return Ok(()),
+            _ = wait_for_termination(&mut self.request_rx, &mut self.key_leases, &mut self.button_leases) => return Ok(()),
         };
 
         // used to send enabled and disabled events
@@ -401,8 +409,8 @@ impl EmulationTask {
             EmulationEvent::EmulationDisabled,
         );
 
-        for key_lease in self.key_leases.values_mut() {
-            key_lease.clear_held();
+        for lease in self.key_leases.values_mut().chain(self.button_leases.values_mut()) {
+            lease.clear_held();
         }
 
         // create active handles
@@ -424,7 +432,7 @@ impl EmulationTask {
         for handle in self.handles.values() {
             tokio::select! {
                 _ = emulation.create(*handle) => {},
-                _ = wait_for_termination(&mut self.request_rx, &mut self.key_leases) => return Ok(()),
+                _ = wait_for_termination(&mut self.request_rx, &mut self.key_leases, &mut self.button_leases) => return Ok(()),
             }
         }
         Ok(())
@@ -454,6 +462,19 @@ impl EmulationTask {
                                 }
                                 Event::Keyboard(KeyboardEvent::Key { time, key, state })
                             }
+                            Event::Pointer(PointerEvent::Button { time, button, state }) => {
+                                if let Some(button_lease) = self.button_leases.get_mut(&addr) {
+                                    match button_lease.observe(time, button, u8::from(state != 0), Instant::now()) {
+                                        KeyEventDecision::Forward => {}
+                                        KeyEventDecision::RefreshOnly => continue,
+                                        KeyEventDecision::Drop => {
+                                            log::trace!("{addr}: dropping stale button event button={button} time={time}");
+                                            continue;
+                                        }
+                                    }
+                                }
+                                Event::Pointer(PointerEvent::Button { time, button, state })
+                            }
                             event => event,
                         };
                         let handle = match self.handles.get(&addr) {
@@ -469,20 +490,25 @@ impl EmulationTask {
                         emulation.consume(event, handle).await?;
                     },
                     ProxyRequest::ReleaseKeys(addr) => {
-                        if let Some(key_lease) = self.key_leases.get_mut(&addr) {
-                            key_lease.clear_held();
-                        }
+                        clear_leases(&mut self.key_leases, &mut self.button_leases, addr);
                         if let Some(&handle) = self.handles.get(&addr) {
                             if let Err(e) = emulation.release_keys(handle).await {
                                 log::warn!("failed to release keys for {addr}: {e}");
                             }
                         }
                     }
-                    ProxyRequest::EnableKeyLease(addr) => {
-                        if let std::collections::hash_map::Entry::Vacant(entry) =
-                            self.key_leases.entry(addr)
-                        {
-                            entry.insert(KeyLeaseReceiver::default());
+                    ProxyRequest::EnableKeyLease(addr, buttons) => {
+                        let new_keys = !self.key_leases.contains_key(&addr);
+                        let new_buttons = buttons && !self.button_leases.contains_key(&addr);
+                        if new_keys {
+                            self.key_leases.insert(addr, KeyLeaseReceiver::default());
+                        }
+                        if new_buttons {
+                            self.button_leases.insert(addr, KeyLeaseReceiver::default());
+                        }
+                        // Leases only cover input seen after negotiation:
+                        // drop anything held from before it.
+                        if new_keys || new_buttons {
                             if let Some(&handle) = self.handles.get(&addr) {
                                 emulation.release_keys(handle).await?;
                             }
@@ -490,6 +516,7 @@ impl EmulationTask {
                     }
                     ProxyRequest::Remove(addr) => {
                         self.key_leases.remove(&addr);
+                        self.button_leases.remove(&addr);
                         if let Some(handle) = self.handles.remove(&addr) {
                             emulation.destroy(handle).await;
                         }
@@ -517,6 +544,24 @@ impl EmulationTask {
                             )
                             .await?;
                     }
+                    let mut expired_buttons = Vec::new();
+                    for (&addr, button_lease) in &mut self.button_leases {
+                        let Some(&handle) = self.handles.get(&addr) else {
+                            continue;
+                        };
+                        for button in button_lease.expired_keys(now) {
+                            expired_buttons.push((addr, handle, button));
+                        }
+                    }
+                    for (addr, handle, button) in expired_buttons {
+                        log::warn!("releasing stale button lease: {addr}, button={button}");
+                        emulation
+                            .consume(
+                                Event::Pointer(PointerEvent::Button { time: 0, button, state: 0 }),
+                                handle,
+                            )
+                            .await?;
+                    }
                 },
             }
         }
@@ -532,24 +577,37 @@ fn to_ipc_pos(pos: Position) -> lan_mouse_ipc::Position {
     }
 }
 
+fn clear_leases(
+    key_leases: &mut HashMap<SocketAddr, KeyLeaseReceiver>,
+    button_leases: &mut HashMap<SocketAddr, KeyLeaseReceiver>,
+    addr: SocketAddr,
+) {
+    for leases in [key_leases, button_leases] {
+        if let Some(lease) = leases.get_mut(&addr) {
+            lease.clear_held();
+        }
+    }
+}
+
 async fn wait_for_termination(
     rx: &mut Receiver<ProxyRequest>,
     key_leases: &mut HashMap<SocketAddr, KeyLeaseReceiver>,
+    button_leases: &mut HashMap<SocketAddr, KeyLeaseReceiver>,
 ) {
     loop {
         match rx.recv().await.expect("channel closed") {
             ProxyRequest::Terminate => return,
             ProxyRequest::Input(_, _) => continue,
-            ProxyRequest::ReleaseKeys(addr) => {
-                if let Some(key_lease) = key_leases.get_mut(&addr) {
-                    key_lease.clear_held();
-                }
-            }
-            ProxyRequest::EnableKeyLease(addr) => {
+            ProxyRequest::ReleaseKeys(addr) => clear_leases(key_leases, button_leases, addr),
+            ProxyRequest::EnableKeyLease(addr, buttons) => {
                 key_leases.entry(addr).or_default();
+                if buttons {
+                    button_leases.entry(addr).or_default();
+                }
             }
             ProxyRequest::Remove(addr) => {
                 key_leases.remove(&addr);
+                button_leases.remove(&addr);
             }
             ProxyRequest::Reenable => continue,
         }
