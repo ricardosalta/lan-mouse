@@ -277,6 +277,9 @@ impl CaptureTask {
         &mut self,
         capture: &mut InputCapture,
     ) -> Result<(), InputCaptureError> {
+        // A new capture session has observed nothing yet: anything still
+        // recorded as held belongs to a session whose ups were never seen.
+        self.clear_held_leases();
         let mut key_heartbeat = tokio::time::interval(KEY_HEARTBEAT_INTERVAL);
         loop {
             tokio::select! {
@@ -413,6 +416,10 @@ impl CaptureTask {
         if let Err(e) = self.conn.send(event, handle).await {
             const DUR: Duration = Duration::from_millis(500);
             debounce!(PREV_LOG, DUR, log::warn!("releasing capture: {e}"));
+            // Once capture is released the matching key/button-ups are never
+            // seen, so stop heartbeating them; otherwise a reconnected peer
+            // would keep the lease alive and the input stuck indefinitely.
+            self.clear_held_leases();
             capture.release().await?;
         }
         Ok(())
@@ -452,6 +459,11 @@ impl CaptureTask {
             }
         }
         Ok(())
+    }
+
+    fn clear_held_leases(&mut self) {
+        self.key_lease_sender.clear_held();
+        self.button_lease_sender.clear_held();
     }
 
     fn lease_accept_ack(&self) -> u32 {
