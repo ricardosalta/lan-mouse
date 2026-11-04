@@ -276,6 +276,9 @@ impl Stream for InputCapture {
     }
 }
 
+// async_trait marks the generated boxed-future fns `#[must_use]`, which newer
+// clippy flags as `double_must_use`; the lint is about macro output, not our code.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + Unpin {
     /// create a new client with the given id

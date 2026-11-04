@@ -409,7 +409,11 @@ impl EmulationTask {
             EmulationEvent::EmulationDisabled,
         );
 
-        for lease in self.key_leases.values_mut().chain(self.button_leases.values_mut()) {
+        for lease in self
+            .key_leases
+            .values_mut()
+            .chain(self.button_leases.values_mut())
+        {
             lease.clear_held();
         }
 

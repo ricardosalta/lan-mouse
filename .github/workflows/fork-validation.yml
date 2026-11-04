@@ -62,9 +62,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y mingw-w64
-      - name: cargo check --target x86_64-pc-windows-gnu (default features)
-        if: success() || failure()
-        run: cargo check --target x86_64-pc-windows-gnu
+      # Default features pull in the GTK frontend, whose -sys crates cannot be
+      # cross-built with mingw. Production Windows builds use
+      # --no-default-features, so that is the feature set checked here.
       - name: cargo check --target x86_64-pc-windows-gnu --no-default-features
         if: success() || failure()
         run: cargo check --target x86_64-pc-windows-gnu --no-default-features

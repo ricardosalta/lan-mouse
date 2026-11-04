@@ -266,6 +266,9 @@ impl InputEmulation {
     }
 }
 
+// async_trait marks the generated boxed-future fns `#[must_use]`, which newer
+// clippy flags as `double_must_use`; the lint is about macro output, not our code.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 trait Emulation: Send {
     async fn consume(
@@ -388,7 +391,9 @@ mod tests {
         let buttons = got
             .iter()
             .filter_map(|e| match e {
-                Event::Pointer(PointerEvent::Button { button, state, .. }) => Some((*button, *state)),
+                Event::Pointer(PointerEvent::Button { button, state, .. }) => {
+                    Some((*button, *state))
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();

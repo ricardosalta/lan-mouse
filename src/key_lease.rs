@@ -435,7 +435,10 @@ mod tests {
     fn button_sender_heartbeats_and_releases_held_buttons() {
         let mut sender = KeyLeaseSender::default();
         let down = sender.button_event(0, input_event::BTN_RIGHT, 1);
-        let PointerEvent::Button { time: generation, .. } = down else {
+        let PointerEvent::Button {
+            time: generation, ..
+        } = down
+        else {
             unreachable!()
         };
         assert_eq!(
@@ -448,7 +451,10 @@ mod tests {
         );
         assert_eq!(sender.held_ids(), vec![input_event::BTN_RIGHT]);
         let release = sender.synthetic_button_release(input_event::BTN_RIGHT);
-        let PointerEvent::Button { time: up, state, .. } = release else {
+        let PointerEvent::Button {
+            time: up, state, ..
+        } = release
+        else {
             unreachable!()
         };
         assert!(serial_is_newer(up, generation));
@@ -461,11 +467,12 @@ mod tests {
         let mut sender = KeyLeaseSender::default();
         let mut receiver = KeyLeaseReceiver::default();
         let start = Instant::now();
-        let times = [(1, 0), (0, 1), (1, 2)]
-            .map(|(state, _)| match sender.button_event(0, input_event::BTN_RIGHT, state) {
+        let times = [(1, 0), (0, 1), (1, 2)].map(|(state, _)| {
+            match sender.button_event(0, input_event::BTN_RIGHT, state) {
                 PointerEvent::Button { time, .. } => (time, state as u8),
                 _ => unreachable!(),
-            });
+            }
+        });
         for (time, state) in times {
             assert_eq!(
                 receiver.observe(time, input_event::BTN_RIGHT, state, start),
@@ -569,7 +576,11 @@ mod tests {
         assert!(sender.button_heartbeats().is_empty());
 
         // not released early ...
-        assert!(receiver.expired_keys(last_refresh + KEY_LEASE_TIMEOUT).is_empty());
+        assert!(
+            receiver
+                .expired_keys(last_refresh + KEY_LEASE_TIMEOUT)
+                .is_empty()
+        );
         // ... released once the lease runs out ...
         let expiry = last_refresh + KEY_LEASE_TIMEOUT + Duration::from_millis(1);
         assert_eq!(receiver.expired_keys(expiry), vec![input_event::BTN_RIGHT]);
