@@ -1,0 +1,93 @@
+# Fork-only validation for agent branches (never upstreamed).
+# Runs the exact commands requested for review on GitHub-hosted runners,
+# because Rust builds are not run on the operator's VPS.
+name: fork-validation
+
+on:
+  push:
+    branches: ["ci/**"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxtst-dev libadwaita-1-dev libgtk-4-dev
+      - name: rustc version
+        run: rustc -Vv && cargo -V
+      - name: cargo fmt --check
+        if: success() || failure()
+        run: cargo fmt --check
+      - name: cargo build --release
+        if: success() || failure()
+        run: cargo build --release
+      - name: cargo test --workspace
+        if: success() || failure()
+        run: cargo test --workspace
+      - name: cargo clippy --workspace -- -D warnings
+        if: success() || failure()
+        run: cargo clippy --workspace -- -D warnings
+      - name: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        if: success() || failure()
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Linux binary hash
+        if: success() || failure()
+        run: sha256sum target/release/lan-mouse Cargo.lock
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: linux-cargo-lock
+          path: Cargo.lock
+
+  windows-gnu-cross:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install mingw-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64
+      - name: cargo check --target x86_64-pc-windows-gnu (default features)
+        if: success() || failure()
+        run: cargo check --target x86_64-pc-windows-gnu
+      - name: cargo check --target x86_64-pc-windows-gnu --no-default-features
+        if: success() || failure()
+        run: cargo check --target x86_64-pc-windows-gnu --no-default-features
+      - name: cargo clippy --target x86_64-pc-windows-gnu --no-default-features -- -D warnings
+        if: success() || failure()
+        run: cargo clippy --target x86_64-pc-windows-gnu --no-default-features -- -D warnings
+      - name: cargo build --release --target x86_64-pc-windows-gnu --no-default-features
+        if: success() || failure()
+        run: |
+          cargo build --release --target x86_64-pc-windows-gnu --no-default-features
+          sha256sum target/x86_64-pc-windows-gnu/release/lan-mouse.exe
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: lan-mouse-windows-gnu
+          path: target/x86_64-pc-windows-gnu/release/lan-mouse.exe
+          if-no-files-found: ignore
+
+  windows-msvc-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test (Windows, no GTK)
+        run: cargo test -p lan-mouse -p input-emulation -p input-event --no-default-features
