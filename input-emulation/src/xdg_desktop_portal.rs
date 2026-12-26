@@ -25,6 +25,25 @@ pub(crate) struct DesktopPortalEmulation {
     proxy: RemoteDesktop,
     session: Session<RemoteDesktop>,
     scroll_remainders: HashMap<EmulationHandle, [i32; 2]>,
+    pointer_speed: f64,
+}
+
+/// Factor applied to incoming pointer motion. Peers send motion in their own
+/// pixels, so a peer with a denser or larger screen moves the pointer too fast.
+const POINTER_SPEED_VAR: &str = "LAN_MOUSE_POINTER_SPEED";
+
+/// Parses the pointer speed factor, falling back to 1.0 (unchanged motion).
+fn parse_pointer_speed(value: Option<&str>) -> f64 {
+    let Some(value) = value else {
+        return 1.0;
+    };
+    match value.trim().parse::<f64>() {
+        Ok(speed) if (0.05..=10.0).contains(&speed) => speed,
+        _ => {
+            log::warn!("ignoring {POINTER_SPEED_VAR}={value:?}: expected 0.05 to 10");
+            1.0
+        }
+    }
 }
 
 fn accumulate_discrete_scroll(remainder: &mut i32, value: i32) -> i32 {
@@ -58,10 +77,15 @@ impl DesktopPortalEmulation {
         log::debug!("started session");
         let session = session;
 
+        let pointer_speed =
+            parse_pointer_speed(std::env::var(POINTER_SPEED_VAR).ok().as_deref());
+        log::info!("pointer speed factor: {pointer_speed}");
+
         Ok(Self {
             proxy,
             session,
             scroll_remainders: HashMap::new(),
+            pointer_speed,
         })
     }
 }
@@ -76,6 +100,7 @@ impl Emulation for DesktopPortalEmulation {
         match event {
             Pointer(p) => match p {
                 PointerEvent::Motion { time: _, dx, dy } => {
+                    let (dx, dy) = (dx * self.pointer_speed, dy * self.pointer_speed);
                     self.proxy
                         .notify_pointer_motion(&self.session, dx, dy, Default::default())
                         .await?;
@@ -204,7 +229,21 @@ impl AsyncDrop for DesktopPortalEmulation {
 
 #[cfg(test)]
 mod tests {
-    use super::accumulate_discrete_scroll;
+    use super::{accumulate_discrete_scroll, parse_pointer_speed};
+
+    #[test]
+    fn pointer_speed_defaults_to_unchanged_motion() {
+        assert_eq!(parse_pointer_speed(None), 1.0);
+        for invalid in ["", "fast", "0", "-1", "0.01", "11", "NaN", "inf"] {
+            assert_eq!(parse_pointer_speed(Some(invalid)), 1.0, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn pointer_speed_accepts_valid_factors() {
+        assert_eq!(parse_pointer_speed(Some("0.62")), 0.62);
+        assert_eq!(parse_pointer_speed(Some(" 1.5\n")), 1.5);
+    }
 
     #[test]
     fn accumulates_high_resolution_scroll() {
