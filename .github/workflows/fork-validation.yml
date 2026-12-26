@@ -1,0 +1,70 @@
+# Fork-only validation for agent branches (never upstreamed).
+# Rust builds are not run on the operator's VPS.
+name: fork-validation
+
+on:
+  push:
+    branches: ["ci/**"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.93.0
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt --check
+        run: cargo fmt --check
+      - name: tests (production features)
+        if: success() || failure()
+        run: |
+          cargo test -p input-emulation --lib --no-default-features --features remote_desktop_portal
+          cargo test --no-default-features --features libei_capture,rdp_emulation
+      - name: clippy
+        if: success() || failure()
+        run: cargo clippy -p input-emulation -p input-capture --lib --no-default-features --features input-emulation/remote_desktop_portal,input-capture/libei -- -D warnings
+      - name: release build
+        if: success() || failure()
+        run: |
+          cargo build --release --locked --no-default-features --features libei_capture,rdp_emulation
+          sha256sum target/release/lan-mouse
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: lan-mouse-fedext
+          path: target/release/lan-mouse
+          if-no-files-found: ignore
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.93.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: tests
+        run: cargo test -p lan-mouse -p input-capture -p input-emulation -p input-event --no-default-features
+      - name: clippy
+        if: success() || failure()
+        run: cargo clippy -p input-capture --all-targets --no-default-features -- -D warnings
+      - name: release build
+        if: success() || failure()
+        shell: bash
+        run: |
+          cargo build --release --locked --no-default-features
+          sha256sum target/release/lan-mouse.exe
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: lan-mouse-z15
+          path: target/release/lan-mouse.exe
+          if-no-files-found: ignore
