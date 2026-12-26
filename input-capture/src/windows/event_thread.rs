@@ -8,22 +8,31 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
-use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, FALSE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
     EnumDisplayDevicesW, EnumDisplaySettingsW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
 use windows::core::{PCWSTR, w};
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW,
-    HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
-    RegisterClassW, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
-    WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+    EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW, HOOKPROC, HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT,
+    LLKHF_EXTENDED, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
+    RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use input_event::{
@@ -91,6 +100,7 @@ enum RequestType {
     ClientUpdate = 0,
     Release = 1,
     Exit = 2,
+    SyncScrollCatcher = 3,
 }
 
 enum ClientUpdate {
@@ -122,6 +132,133 @@ thread_local! {
     static PREV_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     /// displays and generation counter
     static DISPLAYS: RefCell<(Vec<RECT>, i32)> = const { RefCell::new((Vec::new(), 0)) };
+    /// window below the frozen cursor, see [`create_scroll_catcher`]
+    static SCROLL_CATCHER: Cell<Option<HWND>> = const { Cell::new(None) };
+}
+
+/// edge length of the scroll catcher in physical pixels
+const SCROLL_CATCHER_SIZE: i32 = 64;
+
+/// Runs `f` with window coordinates in physical pixels, which is what the low
+/// level mouse hook and `EnumDisplaySettingsW` report, regardless of the DPI
+/// awareness of the process.
+fn with_physical_coordinates<T>(f: impl FnOnce() -> T) -> T {
+    let previous =
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let ret = f();
+    if !previous.0.is_null() {
+        unsafe { SetThreadDpiAwarenessContext(previous) };
+    }
+    ret
+}
+
+/// Creates the (hidden) scroll catcher.
+///
+/// Precision touchpad scrolling is delivered straight to applications using
+/// pointer input or DirectManipulation (e.g. Chromium), bypassing the low level
+/// mouse hook. While a client is active the cursor is frozen at the entry point,
+/// so an application below it would keep scrolling locally. A plain window below
+/// the cursor makes windows fall back to regular wheel events instead.
+fn create_scroll_catcher(instance: HINSTANCE) -> windows::core::Result<HWND> {
+    static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+    if !CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
+        let window_class = WNDCLASSW {
+            lpfnWndProc: Some(scroll_catcher_proc),
+            hInstance: instance,
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+            lpszClassName: w!("lan-mouse-scroll-catcher-class"),
+            ..Default::default()
+        };
+        if unsafe { RegisterClassW(&window_class) } == 0 {
+            let error = windows::core::Error::from_win32();
+            CLASS_REGISTERED.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
+    }
+    with_physical_coordinates(|| unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            w!("lan-mouse-scroll-catcher-class"),
+            w!("lan-mouse-scroll-catcher"),
+            WS_POPUP,
+            0,
+            0,
+            SCROLL_CATCHER_SIZE,
+            SCROLL_CATCHER_SIZE,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?;
+        /* fully transparent windows may not receive input */
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA)?;
+        Ok(hwnd)
+    })
+}
+
+/// shows the scroll catcher below the frozen cursor iff a client is active
+fn sync_scroll_catcher() {
+    let Some(hwnd) = SCROLL_CATCHER.get() else {
+        return;
+    };
+    if ACTIVE_CLIENT.get().is_none() {
+        let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+        return;
+    }
+    let (x, y) = ENTRY_POINT.get();
+    let ret = with_physical_coordinates(|| unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x - SCROLL_CATCHER_SIZE / 2,
+            y - SCROLL_CATCHER_SIZE / 2,
+            SCROLL_CATCHER_SIZE,
+            SCROLL_CATCHER_SIZE,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    });
+    if let Err(e) = ret {
+        log::warn!("could not show scroll catcher: {e}");
+    }
+}
+
+unsafe extern "system" fn scroll_catcher_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        /* only reached if the event did not pass the low level hook,
+         * which swallows everything it forwards */
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            if let Some(pos) = ACTIVE_CLIENT.get() {
+                let event = wheel_event(msg, wparam.0 as u32);
+                if let Err(e) = try_send_event(pos, CaptureEvent::Input(Event::Pointer(event))) {
+                    log::warn!("e: {e}");
+                }
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// `data` holds the wheel delta in its high word
+fn wheel_event(msg: u32, data: u32) -> PointerEvent {
+    let delta = data as i32 >> 16;
+    if msg == WM_MOUSEHWHEEL {
+        PointerEvent::AxisDiscrete120 {
+            axis: 1, // Horizontal
+            value: delta,
+        }
+    } else {
+        PointerEvent::AxisDiscrete120 {
+            axis: 0,
+            value: -delta,
+        }
+    }
 }
 
 fn get_msg() -> Option<MSG> {
@@ -221,6 +358,12 @@ fn start_routine(
         .expect("CreateWindowExW");
     }
 
+    /* capture works without it, except for touchpad scrolling in some apps */
+    match create_scroll_catcher(instance) {
+        Ok(hwnd) => SCROLL_CATCHER.set(Some(hwnd)),
+        Err(e) => log::warn!("could not create scroll catcher: {e}"),
+    }
+
     /* run message loop */
     while let Some(msg) = get_msg() {
         // mouse / keybrd proc do not actually return a message
@@ -230,7 +373,9 @@ fn start_routine(
                 x if x == RequestType::Exit as usize => break,
                 x if x == RequestType::Release as usize => {
                     ACTIVE_CLIENT.take();
+                    sync_scroll_catcher();
                 }
+                x if x == RequestType::SyncScrollCatcher as usize => sync_scroll_catcher(),
                 x if x == RequestType::ClientUpdate as usize => {
                     let requests = {
                         let mut res = vec![];
@@ -244,6 +389,7 @@ fn start_routine(
                     for request in requests {
                         update_clients(request)
                     }
+                    sync_scroll_catcher();
                 }
                 _ => {}
             }
@@ -295,6 +441,16 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         display_util::clamp_to_display_bounds(displays, prev_pos, curr_pos)
     });
     ENTRY_POINT.replace(entry_point);
+
+    /* deferred to the message loop to keep the hook fast */
+    unsafe {
+        let _ = PostThreadMessageW(
+            GetCurrentThreadId(),
+            WM_USER,
+            WPARAM(RequestType::SyncScrollCatcher as usize),
+            LPARAM(0),
+        );
+    }
 
     /* notify main thread */
     log::debug!("ENTERED @ {prev_pos:?} -> {curr_pos:?}");
@@ -517,10 +673,9 @@ fn to_mouse_event(wparam: WPARAM, lparam: LPARAM) -> Option<PointerEvent> {
             let (dx, dy) = (dx as f64, dy as f64);
             Some(PointerEvent::Motion { time: 0, dx, dy })
         }
-        WPARAM(p) if p == WM_MOUSEWHEEL as usize => Some(PointerEvent::AxisDiscrete120 {
-            axis: 0,
-            value: -(mouse_low_level.mouseData as i32 >> 16),
-        }),
+        WPARAM(p) if p == WM_MOUSEWHEEL as usize || p == WM_MOUSEHWHEEL as usize => {
+            Some(wheel_event(p as u32, mouse_low_level.mouseData))
+        }
         WPARAM(p) if p == WM_XBUTTONDOWN as usize || p == WM_XBUTTONUP as usize => {
             let hb = mouse_low_level.mouseData >> 16;
             let button = match hb {
@@ -537,13 +692,38 @@ fn to_mouse_event(wparam: WPARAM, lparam: LPARAM) -> Option<PointerEvent> {
                 state: if p == WM_XBUTTONDOWN as usize { 1 } else { 0 },
             })
         }
-        WPARAM(p) if p == WM_MOUSEHWHEEL as usize => Some(PointerEvent::AxisDiscrete120 {
-            axis: 1, // Horizontal
-            value: mouse_low_level.mouseData as i32 >> 16,
-        }),
         w => {
             log::warn!("unknown mouse event: {w:?}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_events_keep_sign_and_axis() {
+        let data = |delta: i16| (delta as u16 as u32) << 16;
+        assert_eq!(
+            wheel_event(WM_MOUSEWHEEL, data(-30)),
+            PointerEvent::AxisDiscrete120 { axis: 0, value: 30 }
+        );
+        assert_eq!(
+            wheel_event(WM_MOUSEHWHEEL, data(-30)),
+            PointerEvent::AxisDiscrete120 {
+                axis: 1,
+                value: -30
+            }
+        );
+        /* key state flags in the low word are ignored */
+        assert_eq!(
+            wheel_event(WM_MOUSEWHEEL, data(120) | 0x0008),
+            PointerEvent::AxisDiscrete120 {
+                axis: 0,
+                value: -120
+            }
+        );
     }
 }
