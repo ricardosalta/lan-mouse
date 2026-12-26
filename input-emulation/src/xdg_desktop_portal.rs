@@ -77,8 +77,7 @@ impl DesktopPortalEmulation {
         log::debug!("started session");
         let session = session;
 
-        let pointer_speed =
-            parse_pointer_speed(std::env::var(POINTER_SPEED_VAR).ok().as_deref());
+        let pointer_speed = parse_pointer_speed(std::env::var(POINTER_SPEED_VAR).ok().as_deref());
         log::info!("pointer speed factor: {pointer_speed}");
 
         Ok(Self {
