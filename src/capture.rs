@@ -272,7 +272,7 @@ impl CaptureTask {
                 },
                 (handle, event) = self.conn.recv() => {
                     if let Some(active) = self.active_client {
-                        if handle != active {
+                        if !self.conn.same_device(handle, active) {
                             // we only care about events coming from the client we are currently connected to
                             // only `Ack` and `Leave` are relevant
                             continue
@@ -368,6 +368,8 @@ impl CaptureTask {
         if let Err(e) = self.conn.send(event, handle).await {
             const DUR: Duration = Duration::from_millis(500);
             debounce!(PREV_LOG, DUR, log::warn!("releasing capture: {e}"));
+            // the next crossing has to be acknowledged again
+            self.active_client.take();
             capture.release().await?;
         }
         Ok(())

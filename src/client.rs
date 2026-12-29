@@ -270,15 +270,44 @@ impl ClientManager {
             .collect()
     }
 
-    pub(crate) fn set_active_addr(&self, handle: ClientHandle, addr: Option<SocketAddr>) {
-        if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
-            s.active_addr = addr;
+    /// whether both clients refer to the same device, e.g. on different sides
+    pub(crate) fn same_device(&self, a: ClientHandle, b: ClientHandle) -> bool {
+        if a == b {
+            return true;
+        }
+        let clients = self.clients.borrow();
+        match (clients.get(a as usize), clients.get(b as usize)) {
+            (Some((ca, sa)), Some((cb, sb))) => ca.port == cb.port && !sa.ips.is_disjoint(&sb.ips),
+            _ => false,
         }
     }
 
-    pub(crate) fn set_alive(&self, handle: ClientHandle, alive: bool) {
-        if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
-            s.alive = alive;
+    /// The client is connected to `addr`. The connection is shared with all
+    /// other clients for the same device.
+    pub(crate) fn set_connected(&self, handle: ClientHandle, addr: SocketAddr) {
+        for (h, (c, s)) in self.clients.borrow_mut().iter_mut() {
+            let same_addr = c.port == addr.port() && s.ips.contains(&addr.ip());
+            if h as ClientHandle == handle || same_addr {
+                s.active_addr = Some(addr);
+            }
+        }
+    }
+
+    /// the connection to `addr` was closed
+    pub(crate) fn set_disconnected(&self, addr: SocketAddr) {
+        for (_, (_, s)) in self.clients.borrow_mut().iter_mut() {
+            if s.active_addr == Some(addr) {
+                s.active_addr = None;
+            }
+        }
+    }
+
+    /// whether the device connected at `addr` accepts input
+    pub(crate) fn set_alive(&self, addr: SocketAddr, alive: bool) {
+        for (_, (_, s)) in self.clients.borrow_mut().iter_mut() {
+            if s.active_addr == Some(addr) {
+                s.alive = alive;
+            }
         }
     }
 

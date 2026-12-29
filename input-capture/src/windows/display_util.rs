@@ -75,7 +75,7 @@ pub(crate) fn entered_barrier(
 const CORNER_SIZE: i32 = 150;
 
 /// returns whether leaving a display towards `pos` at `point` happens next to
-/// one of its corners. `point` is the last position within a display.
+/// one of its corners. `point` is where the cursor hits the edge.
 pub(crate) fn is_near_corner(point: (i32, i32), displays: &[RECT], pos: Position) -> bool {
     let Some(d) = displays.iter().find(|d| is_within_dp_region(point, d)) else {
         return false;
