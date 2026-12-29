@@ -354,6 +354,11 @@ impl CaptureTask {
                 .expect("channel closed");
         }
 
+        // left over input from before the capture was released
+        if self.active_client != Some(handle) {
+            return Ok(());
+        }
+
         let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
 
         let event = match event {
