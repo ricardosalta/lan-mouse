@@ -18,6 +18,9 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+};
 use windows::core::{PCWSTR, w};
 
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -439,6 +442,15 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         return ret;
     }
 
+    /* keep hot corners and dragging (e.g. snapping windows) local */
+    if button_pressed()
+        || DISPLAYS.with_borrow(|(displays, _)| {
+            display_util::is_near_corner(prev_pos, displays, pos)
+        })
+    {
+        return ret;
+    }
+
     /* update active client and entry point */
     ACTIVE_CLIENT.replace(Some(pos));
     let entry_point = DISPLAYS.with_borrow(|(displays, _)| {
@@ -462,6 +474,13 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     blocking_send_event(active, CaptureEvent::Begin);
 
     ret
+}
+
+/// The release of a button pressed on this device would only reach the client.
+fn button_pressed() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+        .into_iter()
+        .any(|key| unsafe { GetAsyncKeyState(key.0 as i32) } < 0)
 }
 
 unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
